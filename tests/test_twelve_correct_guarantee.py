@@ -13,9 +13,12 @@ def _rows(sign_tuples):
     return [Row(signs=list(signs), kvot=1, people_odds=1, market_odds=1) for signs in sign_tuples]
 
 
-def _assert_exhaustively_covered(base_row, retained):
+def _assert_exhaustively_covered(base_row, retained, outcomes=None):
     retained_signs = [row.signs for row in retained]
-    for original in product(*(tuple(dict.fromkeys(signs)) for signs in base_row)):
+    originals = outcomes if outcomes is not None else product(
+        *(tuple(dict.fromkeys(signs)) for signs in base_row)
+    )
+    for original in originals:
         assert any(
             sum(left != right for left, right in zip(original, candidate)) <= 1
             for candidate in retained_signs
@@ -69,9 +72,13 @@ def test_duplicate_candidates_do_not_change_selection():
     assert [row.signs for row in unique] == [row.signs for row in duplicated]
 
 
-def test_restrictive_candidate_set_returns_explicit_error():
-    with pytest.raises(ValueError, match="impossible"):
-        reduce_with_twelve_correct_guarantee(["1X", "1X"], _rows([("1", "1")]))
+def test_candidate_rows_define_the_coverage_universe():
+    filtered_outcomes = [("1", "1")]
+    retained = reduce_with_twelve_correct_guarantee(
+        ["1X", "1X"], _rows(filtered_outcomes)
+    )
+    assert [row.signs for row in retained] == [["1", "1"]]
+    _assert_exhaustively_covered(["1X", "1X"], retained, filtered_outcomes)
 
 
 def test_every_original_row_is_independently_verified():
@@ -95,12 +102,20 @@ def test_streamed_candidate_filtering_keeps_the_guarantee():
     _assert_exhaustively_covered(base, retained)
 
 
-def test_streamed_reduction_rejects_group_filter_that_blocks_guarantee():
+def test_streamed_reduction_covers_only_group_filtered_outcomes():
     restrictive_group = GroupReduction(
         picks=[SignPick(match_no=1, sign="1"), SignPick(match_no=2, sign="1")],
         min_hits=2,
         max_hits=2,
     )
-    with pytest.raises(ValueError, match="impossible"):
+    retained = select_guaranteed_rows(["1X", "1X"], [], None, [restrictive_group])
+    assert [row.signs for row in retained] == [["1", "1"]]
+
+
+def test_streamed_reduction_reports_when_filters_leave_no_outcomes():
+    restrictive_group = GroupReduction(
+        picks=[SignPick(match_no=1, sign="2")], min_hits=1, max_hits=1
+    )
+    with pytest.raises(ValueError, match="no outcome rows"):
         select_guaranteed_rows(["1X", "1X"], [], None, [restrictive_group])
 

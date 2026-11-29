@@ -62,6 +62,11 @@ def _select_ids(
             if candidate_predicate(_decode_row(row_id, domains, weights)):
                 allowed[row_id] = 1
 
+    targets = allowed.copy()
+    target_count = sum(targets)
+    if target_count == 0:
+        raise ValueError("Existing filters left no outcome rows for the guarantee.")
+
     counts = bytearray(row_count)
     # Intrusive per-coverage bucket lists use fixed-width arrays. Candidates move
     # between buckets as nearby original rows become covered; each row moves at
@@ -95,26 +100,37 @@ def _select_ids(
         previous[row_id] = -1
         following[row_id] = -1
 
+    if candidate_predicate is None:
+        # With no filters the full Cartesian system is both targets and candidates,
+        # so every row has the same radius-one coverage degree.
+        for candidate_id, is_allowed in enumerate(allowed):
+            if is_allowed:
+                counts[candidate_id] = maximum_coverage
+    else:
+        # Count only neighboring outcomes that survived the existing reductions.
+        for original_id, is_target in enumerate(targets):
+            if not is_target:
+                continue
+            for candidate_id in _neighbor_ids(original_id, domains, weights):
+                if allowed[candidate_id]:
+                    counts[candidate_id] += 1
+
     highest_score = 0
     for candidate_id, is_allowed in enumerate(allowed):
-        if not is_allowed:
-            continue
-        # Every row in this Cartesian system has the same radius-one degree.
-        counts[candidate_id] = maximum_coverage
-        add_to_bucket(candidate_id, maximum_coverage)
-        highest_score = maximum_coverage
+        if is_allowed:
+            score = counts[candidate_id]
+            add_to_bucket(candidate_id, score)
+            highest_score = max(highest_score, score)
 
-    uncovered = bytearray(b"\x01") * row_count
-    uncovered_count = row_count
+    uncovered = targets.copy()
+    uncovered_count = target_count
     retained_ids = array("i")
 
     while uncovered_count:
         while highest_score > 0 and heads[highest_score] < 0:
             highest_score -= 1
         if highest_score == 0:
-            raise ValueError(
-                "Twelve-correct guarantee is impossible with the rows allowed by existing reductions."
-            )
+            raise ValueError("Twelve-correct guarantee could not cover filtered outcomes.")
 
         chosen = heads[highest_score]
         remove_from_bucket(chosen, highest_score)
@@ -143,12 +159,12 @@ def _select_ids(
                     allowed[affected_id] = 0
 
     # Independently reconstruct coverage from retained rows, then inspect every
-    # original point. This visits at most degree*retained rows, not degree*N.
+    # filtered target. This visits at most degree*retained rows, not degree*N.
     verified_coverage = bytearray(row_count)
     for retained_id in retained_ids:
         for original_id in _neighbor_ids(retained_id, domains, weights):
             verified_coverage[original_id] = 1
-    if not all(verified_coverage):
+    if any(target and not verified_coverage[index] for index, target in enumerate(targets)):
         raise ValueError("Twelve-correct guarantee verification failed.")
 
     return domains, weights, retained_ids
