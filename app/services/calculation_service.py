@@ -14,8 +14,12 @@ from app.repositories.calculation_repo import (
     calc_people_odds,
     calc_value_of_favorite,
 )
+from app.services.budget_coverage import (
+    build_filtered_outcome_mask,
+    evaluate_coverage,
+    reduce_with_budget,
+)
 from app.services.twelve_correct_guarantee import select_guaranteed_rows
-from app.services.budget_coverage import evaluate_coverage, select_budget_rows
 
 
 def reduce_service(
@@ -28,14 +32,15 @@ def reduce_service(
 ) -> ReduceResponseDto:
 
     if coverage_reduction is not None and coverage_reduction.enabled:
+        group_reductions = reduce_filter.groups if reduce_filter is not None else None
         if coverage_reduction.mode == "budget":
             if coverage_reduction.max_rows is None:
                 raise ValueError("A positive maximum row count is required for budget mode.")
-            rows = select_budget_rows(
+            rows, outcome_mask = reduce_with_budget(
                 base_row,
                 coupon,
                 filter_value,
-                reduce_filter.groups if reduce_filter is not None else None,
+                group_reductions,
                 coverage_reduction.max_rows,
             )
         else:
@@ -43,9 +48,12 @@ def reduce_service(
                 base_row,
                 coupon,
                 filter_value,
-                reduce_filter.groups if reduce_filter is not None else None,
+                group_reductions,
             )
-        coverage_result = evaluate_coverage(base_row, rows)
+            outcome_mask = build_filtered_outcome_mask(
+                base_row, coupon, filter_value, group_reductions
+            )
+        coverage_result = evaluate_coverage(base_row, rows, outcome_mask)
         return ReduceResponseDto(
             rows=rows,
             sign_representations=calculate_sign_representations(rows, len(base_row)),
@@ -53,16 +61,20 @@ def reduce_service(
         )
 
     if twelve_correct_guarantee:
+        group_reductions = reduce_filter.groups if reduce_filter is not None else None
         rows = select_guaranteed_rows(
             base_row,
             coupon,
             filter_value,
-            reduce_filter.groups if reduce_filter is not None else None,
+            group_reductions,
+        )
+        outcome_mask = build_filtered_outcome_mask(
+            base_row, coupon, filter_value, group_reductions
         )
         return ReduceResponseDto(
             rows=rows,
             sign_representations=calculate_sign_representations(rows, len(base_row)),
-            coverage_result=evaluate_coverage(base_row, rows),
+            coverage_result=evaluate_coverage(base_row, rows, outcome_mask),
         )
 
     add_value_to_all_rows = append_calculations_to_all_rows(base_row, coupon)

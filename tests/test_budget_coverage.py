@@ -5,9 +5,14 @@ import pytest
 from app.models.data_classes import (
     CoverageReductionConfigDto,
     GroupReduction,
+    ReductionFilterDto,
     SignPick,
 )
-from app.services.budget_coverage import evaluate_coverage, select_budget_rows
+from app.services.budget_coverage import (
+    build_filtered_outcome_mask,
+    evaluate_coverage,
+    select_budget_rows,
+)
 from app.services.calculation_service import reduce_service
 
 
@@ -29,14 +34,14 @@ def _exhaustive_counts(base_row, selected):
     }, distances
 
 
-def test_budget_never_exceeds_limit_and_greedily_covers_original_outcomes():
+def test_budget_never_exceeds_limit_and_greedily_covers_filtered_outcomes():
     base = ["1X2"] * 3
     selected = select_budget_rows(base, [], None, None, 1)
     result = evaluate_coverage(base, selected)
 
     assert len(selected) == 1
     assert result.selected_row_count <= 1
-    assert result.original_row_count == 27
+    assert result.outcome_row_count == 27
     assert result.covered_rows == {"3": 1, "2": 7, "1": 19, "0": 27}
     assert result.coverage["2"] == pytest.approx(7 / 27 * 100)
     assert result.guaranteed_correct == 0
@@ -58,7 +63,7 @@ def test_budget_reports_partial_coverage_when_limit_is_too_small():
     result = evaluate_coverage(base, selected)
 
     assert len(selected) == 1
-    assert result.covered_rows["2"] < result.original_row_count
+    assert result.covered_rows["2"] < result.outcome_row_count
     assert result.guaranteed_correct == 0
 
 
@@ -68,10 +73,12 @@ def test_empty_filtered_candidate_set_has_zero_coverage_and_no_guarantee():
         picks=[SignPick(match_no=1, sign="2")], min_hits=1
     )
     selected = select_budget_rows(base, [], None, [impossible], 5)
-    result = evaluate_coverage(base, selected)
+    outcome_mask = build_filtered_outcome_mask(base, [], None, [impossible])
+    result = evaluate_coverage(base, selected, outcome_mask)
 
     assert selected == []
     assert result.selected_row_count == 0
+    assert result.outcome_row_count == 0
     assert result.covered_rows == {"2": 0, "1": 0, "0": 0}
     assert result.guaranteed_correct is None
 
@@ -84,12 +91,13 @@ def test_existing_group_reductions_limit_candidates_not_coverage_universe():
         max_hits=2,
     )
     selected = select_budget_rows(base, [], None, [group], 1)
-    result = evaluate_coverage(base, selected)
+    outcome_mask = build_filtered_outcome_mask(base, [], None, [group])
+    result = evaluate_coverage(base, selected, outcome_mask)
 
     assert [row.signs for row in selected] == [["1", "1"]]
-    assert result.original_row_count == 4
-    assert result.covered_rows["1"] == 3
-    assert result.covered_rows["0"] == 4
+    assert result.outcome_row_count == 1
+    assert result.covered_rows["2"] == 1
+    assert result.coverage["2"] == 100.0
 
 
 def test_duplicate_signs_and_candidates_do_not_inflate_counts():
@@ -97,7 +105,7 @@ def test_duplicate_signs_and_candidates_do_not_inflate_counts():
     selected = select_budget_rows(base, [], None, None, 10)
     result = evaluate_coverage(base, selected)
 
-    assert result.original_row_count == 4
+    assert result.outcome_row_count == 4
     assert result.selected_row_count <= 4
     assert result.covered_rows["0"] == 4
 
@@ -142,6 +150,28 @@ def test_budget_mode_is_wired_to_the_reduction_response():
 
     assert len(result.rows) == 1
     assert result.coverage_result is not None
-    assert result.coverage_result.original_row_count == 4
+    assert result.coverage_result.outcome_row_count == 4
     assert result.coverage_result.selected_row_count == 1
     assert result.coverage_result.coverage["2"] == 25.0
+
+
+def test_guarantee_mode_reports_full_12_correct_coverage_of_filtered_set():
+    base = ["1X", "1X"]
+    group = GroupReduction(
+        picks=[SignPick(match_no=1, sign="1"), SignPick(match_no=2, sign="1")],
+        min_hits=2,
+        max_hits=2,
+    )
+    result = reduce_service(
+        base,
+        [],
+        None,
+        ReductionFilterDto(groups=[group]),
+        coverage_reduction=CoverageReductionConfigDto(mode="guarantee"),
+    )
+
+    assert [row.signs for row in result.rows] == [["1", "1"]]
+    assert result.coverage_result is not None
+    assert result.coverage_result.outcome_row_count == 1
+    assert result.coverage_result.coverage["1"] == 100.0
+    assert result.coverage_result.guaranteed_correct == 2

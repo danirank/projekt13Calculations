@@ -242,7 +242,7 @@ class CoverageReductionConfigDto(BaseModel):
 
 
 class CoverageResultDto(BaseModel):
-    original_row_count: int
+    outcome_row_count: int
     selected_row_count: int
     reduction_percentage: float
     guaranteed_correct: int | None

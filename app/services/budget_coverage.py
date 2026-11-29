@@ -69,37 +69,65 @@ def _candidate_filter(
     return is_candidate
 
 
-def select_budget_rows(
+def build_filtered_outcome_mask(
+    base_row: list[str],
+    coupon: list[MatchInfoDto],
+    filter_value: FilterValue | None,
+    group_reductions: Iterable[GroupReduction] | None,
+) -> bytearray | None:
+    """Return the post-filter outcome set; None represents the full system."""
+    domains, weights, row_count = _make_layout(base_row)
+    predicate = _candidate_filter(coupon, filter_value, group_reductions)
+    if predicate is None:
+        return None
+
+    outcomes = bytearray(row_count)
+    for row_id in range(row_count):
+        if predicate(_decode_row(row_id, domains, weights)):
+            outcomes[row_id] = 1
+    return outcomes
+
+
+def reduce_with_budget(
     base_row: list[str],
     coupon: list[MatchInfoDto],
     filter_value: FilterValue | None,
     group_reductions: Iterable[GroupReduction] | None,
     max_rows: int,
-) -> list[Row]:
-    """Greedily maximize newly covered original outcomes within max_rows."""
+) -> tuple[list[Row], bytearray | None]:
+    """Greedily maximize newly covered filtered outcomes within max_rows."""
     if max_rows <= 0:
         raise ValueError("Maximum number of rows must be a positive integer.")
 
     domains, weights, row_count = _make_layout(base_row)
-    candidate_predicate = _candidate_filter(
-        coupon, filter_value, group_reductions
+    outcomes = build_filtered_outcome_mask(
+        base_row, coupon, filter_value, group_reductions
     )
     candidates = bytearray(row_count)
-    if candidate_predicate is None:
+    if outcomes is None:
         candidates[:] = b"\x01" * row_count
     else:
-        for row_id in range(row_count):
-            if candidate_predicate(_decode_row(row_id, domains, weights)):
-                candidates[row_id] = 1
+        candidates[:] = outcomes
 
     candidate_count = sum(candidates)
     if not candidate_count:
-        return []
+        return [], outcomes
 
-    # Every candidate has the same radius-one neighborhood in this Cartesian
-    # system. Scores only decrease as original outcomes become covered.
+    # Without filters every candidate has the same radius-one score. Otherwise
+    # initialize scores from only the outcomes that survived the filters.
     max_score = 1 + sum(len(domain) - 1 for domain in domains)
     scores = bytearray(row_count)
+    if outcomes is None:
+        for row_id, allowed in enumerate(candidates):
+            if allowed:
+                scores[row_id] = max_score
+    else:
+        for outcome_id, is_outcome in enumerate(outcomes):
+            if not is_outcome:
+                continue
+            for candidate_id in _neighbor_ids(outcome_id, domains, weights):
+                if candidates[candidate_id]:
+                    scores[candidate_id] += 1
     previous = array("i", [-1]) * row_count
     following = array("i", [-1]) * row_count
     heads = [-1] * (max_score + 1)
@@ -129,11 +157,12 @@ def select_budget_rows(
 
     for row_id, allowed in enumerate(candidates):
         if allowed:
-            scores[row_id] = max_score
-            add(row_id, max_score)
+            score = scores[row_id]
+            if score:
+                add(row_id, score)
 
-    uncovered = bytearray(b"\x01") * row_count
-    uncovered_count = row_count
+    uncovered = outcomes.copy() if outcomes is not None else bytearray(b"\x01") * row_count
+    uncovered_count = candidate_count
     selected_ids: list[int] = []
     highest_score = max_score
 
@@ -165,12 +194,27 @@ def select_budget_rows(
                 else:
                     candidates[candidate_id] = 0
 
-    return [
+    selected = [
         append_calculations_to_single_row(
             _decode_row(row_id, domains, weights), coupon
         )
         for row_id in selected_ids
     ]
+    return selected, outcomes
+
+
+def select_budget_rows(
+    base_row: list[str],
+    coupon: list[MatchInfoDto],
+    filter_value: FilterValue | None,
+    group_reductions: Iterable[GroupReduction] | None,
+    max_rows: int,
+) -> list[Row]:
+    """Compatibility helper returning only the selected budget rows."""
+    rows, _ = reduce_with_budget(
+        base_row, coupon, filter_value, group_reductions, max_rows
+    )
+    return rows
 
 
 def _digit_masks(
@@ -216,8 +260,20 @@ def _neighbor_bitset(
     return expanded
 
 
-def evaluate_coverage(base_row: list[str], rows: list[Row]) -> CoverageResultDto:
-    """Verify nearest selected-row distances for every original math outcome."""
+def _mask_to_bitset(outcomes: bytearray | None, row_count: int) -> int:
+    if outcomes is None:
+        return (1 << row_count) - 1
+    packed = bytearray((row_count + 7) // 8)
+    for row_id, included in enumerate(outcomes):
+        if included:
+            packed[row_id >> 3] |= 1 << (row_id & 7)
+    return int.from_bytes(packed, "little")
+
+
+def evaluate_coverage(
+    base_row: list[str], rows: list[Row], outcomes: bytearray | None = None
+) -> CoverageResultDto:
+    """Verify coverage against the outcomes that remain after filtering."""
     domains, weights, row_count = _make_layout(base_row)
     match_count = len(domains)
     row_ids_by_sign = [
@@ -232,29 +288,33 @@ def evaluate_coverage(base_row: list[str], rows: list[Row]) -> CoverageResultDto
         selected_ids.append(row_id)
 
     full_mask = (1 << row_count) - 1
+    outcome_bits = _mask_to_bitset(outcomes, row_count)
+    outcome_count = outcome_bits.bit_count()
     frontier = 0
     for row_id in selected_ids:
         frontier |= 1 << row_id
     visited = frontier
     masks = _digit_masks(row_count, domains, weights)
     distance = 0
-    coverage_by_distance = {0: frontier.bit_count()}
-    while frontier and visited.bit_count() < row_count:
+    coverage_by_distance = {0: (frontier & outcome_bits).bit_count()}
+    covered_outcomes = coverage_by_distance[0]
+    while frontier and covered_outcomes < outcome_count:
         distance += 1
         frontier = _neighbor_bitset(frontier, domains, weights, masks)
         frontier &= full_mask ^ visited
         if not frontier:
             break
         visited |= frontier
+        covered_outcomes = (visited & outcome_bits).bit_count()
         if distance <= 3:
-            coverage_by_distance[distance] = visited.bit_count()
+            coverage_by_distance[distance] = covered_outcomes
 
-    fully_evaluated = bool(rows) and visited.bit_count() == row_count
+    fully_evaluated = bool(rows) and outcome_count > 0 and covered_outcomes == outcome_count
     counts = {}
     for correct in range(max(0, match_count - 3), match_count + 1):
         cutoff = match_count - correct
         counts[str(correct)] = (
-            row_count
+            outcome_count
             if fully_evaluated and cutoff >= distance
             else coverage_by_distance.get(cutoff, 0)
         )
@@ -264,16 +324,16 @@ def evaluate_coverage(base_row: list[str], rows: list[Row]) -> CoverageResultDto
         key = str(correct)
         count = counts.get(key, 0)
         covered_rows[key] = count
-        distribution[key] = round(count * 100 / row_count, 4) if row_count else 0.0
+        distribution[key] = round(count * 100 / outcome_count, 4) if outcome_count else 0.0
 
     guaranteed = max(match_count - distance, 0) if fully_evaluated else None
     selected_count = len(rows)
     return CoverageResultDto(
-        original_row_count=row_count,
+        outcome_row_count=outcome_count,
         selected_row_count=selected_count,
         reduction_percentage=round(
-            (row_count - selected_count) * 100 / row_count, 4
-        ) if row_count else 0.0,
+            (outcome_count - selected_count) * 100 / outcome_count, 4
+        ) if outcome_count else 0.0,
         guaranteed_correct=guaranteed,
         coverage=distribution,
         covered_rows=covered_rows,
