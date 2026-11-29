@@ -21,6 +21,7 @@ class ReduceRequest(BaseModel):
     coupon: list[MatchInfoDto] = Field(min_length=1)
     filter_value: FilterValue = Field(default_factory=FilterValue)
     reduce_filter: ReductionFilterDto | None = None
+    twelve_correct_guarantee: bool = False
 
 
 class InitCouponDataRequest(BaseModel):
@@ -61,6 +62,7 @@ def reduce(req: func.HttpRequest) -> func.HttpResponse:
             payload.coupon,
             payload.filter_value,
             payload.reduce_filter,
+            payload.twelve_correct_guarantee,
         )
         return _json_response(result)
     except ValidationError as error:

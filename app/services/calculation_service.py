@@ -13,6 +13,7 @@ from app.repositories.calculation_repo import (
     calc_people_odds,
     calc_value_of_favorite,
 )
+from app.services.twelve_correct_guarantee import reduce_with_twelve_correct_guarantee
 
 
 def reduce_service(
@@ -20,6 +21,7 @@ def reduce_service(
     coupon: list[MatchInfoDto],
     filter_value: FilterValue | None,
     reduce_filter: ReductionFilterDto | None,
+    twelve_correct_guarantee: bool = False,
 ) -> ReduceResponseDto:
 
     add_value_to_all_rows = append_calculations_to_all_rows(base_row, coupon)
@@ -27,6 +29,8 @@ def reduce_service(
     rows = filter_value_and_row_reductions(
         add_value_to_all_rows, filter_value, reduce_filter
     )
+    if twelve_correct_guarantee:
+        rows = reduce_with_twelve_correct_guarantee(base_row, rows)
     return ReduceResponseDto(
         rows=rows,
         sign_representations=calculate_sign_representations(rows, len(base_row)),
