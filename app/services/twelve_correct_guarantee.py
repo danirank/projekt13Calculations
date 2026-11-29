@@ -1,69 +1,233 @@
-"""Optional deterministic radius-one set-cover reduction."""
+"""Memory-efficient deterministic radius-one greedy set cover."""
 
-from itertools import product
+from array import array
+from collections.abc import Callable, Iterable
 
-from app.models.data_classes import Row
+from app.models.data_classes import FilterValue, GroupReduction, MatchInfoDto, Row
+from app.repositories.calculation_repo import (
+    append_calculations_to_single_row,
+    apply_value_filters,
+    is_valid_row,
+)
 
 
-def _neighboring_rows(row: tuple[str, ...], domains: tuple[tuple[str, ...], ...]):
-    """Yield the row itself and rows differing in one position, in domain order."""
-    yield row
+def _make_layout(base_row: list[str]):
+    domains = tuple(tuple(dict.fromkeys(signs)) for signs in base_row)
+    if any(not domain for domain in domains):
+        raise ValueError("Twelve-correct guarantee cannot cover an empty system.")
+
+    weights = [1] * len(domains)
+    row_count = 1
+    for index in range(len(domains) - 1, -1, -1):
+        weights[index] = row_count
+        row_count *= len(domains[index])
+    return domains, tuple(weights), row_count
+
+
+def _decode_row(row_id: int, domains: tuple[tuple[str, ...], ...], weights: tuple[int, ...]):
+    return tuple(
+        domain[(row_id // weight) % len(domain)]
+        for domain, weight in zip(domains, weights)
+    )
+
+
+def _neighbor_ids(
+    row_id: int,
+    domains: tuple[tuple[str, ...], ...],
+    weights: tuple[int, ...],
+):
+    """Yield mixed-radix IDs for the row and all valid one-sign changes."""
+    yield row_id
     for index, domain in enumerate(domains):
-        for sign in domain:
-            if sign != row[index]:
-                yield row[:index] + (sign,) + row[index + 1 :]
+        weight = weights[index]
+        digit = (row_id // weight) % len(domain)
+        for replacement in range(len(domain)):
+            if replacement != digit:
+                yield row_id + (replacement - digit) * weight
+
+
+def _select_ids(
+    base_row: list[str],
+    candidate_predicate: Callable[[tuple[str, ...]], bool] | None,
+) -> tuple[tuple[tuple[str, ...], ...], tuple[int, ...], array]:
+    """Select candidate IDs using O(N) compact memory and local edge updates."""
+    domains, weights, row_count = _make_layout(base_row)
+    maximum_coverage = 1 + sum(len(domain) - 1 for domain in domains)
+    allowed = bytearray(row_count)
+
+    if candidate_predicate is None:
+        allowed[:] = b"\x01" * row_count
+    else:
+        for row_id in range(row_count):
+            if candidate_predicate(_decode_row(row_id, domains, weights)):
+                allowed[row_id] = 1
+
+    counts = bytearray(row_count)
+    # Intrusive per-coverage bucket lists use fixed-width arrays. Candidates move
+    # between buckets as nearby original rows become covered; each row moves at
+    # most once per neighbor edge. Insertion order supplies deterministic ties.
+    previous = array("i", [-1]) * row_count
+    following = array("i", [-1]) * row_count
+    heads = [-1] * (maximum_coverage + 1)
+    tails = [-1] * (maximum_coverage + 1)
+
+    def add_to_bucket(row_id: int, score: int) -> None:
+        tail = tails[score]
+        previous[row_id] = tail
+        following[row_id] = -1
+        if tail < 0:
+            heads[score] = row_id
+        else:
+            following[tail] = row_id
+        tails[score] = row_id
+
+    def remove_from_bucket(row_id: int, score: int) -> None:
+        before = previous[row_id]
+        after = following[row_id]
+        if before < 0:
+            heads[score] = after
+        else:
+            following[before] = after
+        if after < 0:
+            tails[score] = before
+        else:
+            previous[after] = before
+        previous[row_id] = -1
+        following[row_id] = -1
+
+    highest_score = 0
+    for candidate_id, is_allowed in enumerate(allowed):
+        if not is_allowed:
+            continue
+        # Every row in this Cartesian system has the same radius-one degree.
+        counts[candidate_id] = maximum_coverage
+        add_to_bucket(candidate_id, maximum_coverage)
+        highest_score = maximum_coverage
+
+    uncovered = bytearray(b"\x01") * row_count
+    uncovered_count = row_count
+    retained_ids = array("i")
+
+    while uncovered_count:
+        while highest_score > 0 and heads[highest_score] < 0:
+            highest_score -= 1
+        if highest_score == 0:
+            raise ValueError(
+                "Twelve-correct guarantee is impossible with the rows allowed by existing reductions."
+            )
+
+        chosen = heads[highest_score]
+        remove_from_bucket(chosen, highest_score)
+        allowed[chosen] = 0
+        retained_ids.append(chosen)
+
+        # A selected row covers its own point and all valid one-sign neighbors.
+        for original_id in _neighbor_ids(chosen, domains, weights):
+            if not uncovered[original_id]:
+                continue
+            uncovered[original_id] = 0
+            uncovered_count -= 1
+
+            # The radius-one relation is symmetric. Update only candidates that
+            # covered this newly covered original row.
+            for affected_id in _neighbor_ids(original_id, domains, weights):
+                if not allowed[affected_id]:
+                    continue
+                old_score = counts[affected_id]
+                remove_from_bucket(affected_id, old_score)
+                new_score = old_score - 1
+                counts[affected_id] = new_score
+                if new_score:
+                    add_to_bucket(affected_id, new_score)
+                else:
+                    allowed[affected_id] = 0
+
+    # Independently reconstruct coverage from retained rows, then inspect every
+    # original point. This visits at most degree*retained rows, not degree*N.
+    verified_coverage = bytearray(row_count)
+    for retained_id in retained_ids:
+        for original_id in _neighbor_ids(retained_id, domains, weights):
+            verified_coverage[original_id] = 1
+    if not all(verified_coverage):
+        raise ValueError("Twelve-correct guarantee verification failed.")
+
+    return domains, weights, retained_ids
+
+
+def select_guaranteed_rows(
+    base_row: list[str],
+    coupon: list[MatchInfoDto],
+    filter_value: FilterValue | None,
+    group_reductions: Iterable[GroupReduction] | None,
+) -> list[Row]:
+    """Filter candidates while streaming, then materialize only retained rows."""
+    groups = tuple(group_reductions or ())
+    candidate_predicate: Callable[[tuple[str, ...]], bool] | None
+
+    # The standard UI defaults use zero minimums and no maximums. Such value
+    # bounds cannot exclude ordinary nonnegative odds, so avoid building a Row
+    # object for every mathematical row in that common case.
+    requires_value_calculation = False
+    if filter_value is not None:
+        negative_market_values = any(
+            min(match.Odds1, match.OddsX, match.Odds2) < 0 for match in coupon
+        )
+        negative_people_values = any(
+            min(match.FolkOdds1, match.FolkOddsX, match.FolkOdds2) < 0
+            for match in coupon
+        )
+        negative_kvot_values = any(
+            min(match.Kvot1, match.KvotX, match.Kvot2) < 0 for match in coupon
+        )
+        requires_value_calculation = any(
+            value is not None
+            for value in (
+                filter_value.Market.MaxOdds,
+                filter_value.People.MaxOdds,
+                filter_value.Kvot.MaxKvot,
+            )
+        ) or (
+            filter_value.Market.MinOdds is not None
+            and (filter_value.Market.MinOdds > 0 or negative_market_values)
+        ) or (
+            filter_value.People.MinOdds is not None
+            and (filter_value.People.MinOdds > 0 or negative_people_values)
+        ) or (
+            filter_value.Kvot.MinKvot is not None
+            and (filter_value.Kvot.MinKvot > 0 or negative_kvot_values)
+        )
+
+    if not groups and not requires_value_calculation:
+        candidate_predicate = None
+    else:
+        def candidate_predicate(signs: tuple[str, ...]) -> bool:
+            if groups and not all(is_valid_row(signs, group) for group in groups):
+                return False
+            if not requires_value_calculation:
+                return True
+            row = append_calculations_to_single_row(signs, coupon)
+            return bool(apply_value_filters([row], filter_value))
+
+    domains, weights, retained_ids = _select_ids(base_row, candidate_predicate)
+    return [
+        append_calculations_to_single_row(
+            _decode_row(row_id, domains, weights), coupon
+        )
+        for row_id in retained_ids
+    ]
 
 
 def reduce_with_twelve_correct_guarantee(
     base_row: list[str], candidates: list[Row]
 ) -> list[Row]:
-    """Greedily cover every original row with a candidate at Hamming distance <= 1.
-
-    Coverage uses Python integer bitsets. For N original rows and C unique candidates,
-    construction visits at most N*(1+2*M) neighbors (M matches); greedy selection
-    performs at most C big-integer intersections per selected row. Space is
-    O(C*N) bits plus O(N*M) for enumerated source rows.
-    """
-    domains = tuple(tuple(dict.fromkeys(signs)) for signs in base_row)
-    original_rows = list(product(*domains))
-    if not original_rows:
-        raise ValueError("Twelve-correct guarantee cannot cover an empty system.")
-
-    candidate_rows = list(dict.fromkeys(tuple(row.signs) for row in candidates))
-    if any(len(row) != len(domains) for row in candidate_rows):
-        raise ValueError("Candidate rows must have the same match count as the original system.")
-    candidate_indices = {row: index for index, row in enumerate(candidate_rows)}
-    coverage = [0] * len(candidate_rows)
-
-    for original_index, original in enumerate(original_rows):
-        bit = 1 << original_index
-        for neighbor in _neighboring_rows(original, domains):
-            candidate_index = candidate_indices.get(neighbor)
-            if candidate_index is not None:
-                coverage[candidate_index] |= bit
-
-    uncovered = (1 << len(original_rows)) - 1
-    selected: list[int] = []
-    while uncovered:
-        best_index = -1
-        best_count = 0
-        for index, covered in enumerate(coverage):
-            count = (covered & uncovered).bit_count()
-            if count > best_count:
-                best_index, best_count = index, count
-        if best_index < 0:
-            raise ValueError(
-                "Twelve-correct guarantee is impossible with the rows allowed by existing reductions."
-            )
-        selected.append(best_index)
-        uncovered &= ~coverage[best_index]
-
-    retained_keys = {candidate_rows[index] for index in selected}
-    # Independent verification directly checks each original row against retained candidates.
-    retained_index = {row for row in retained_keys}
-    for original in original_rows:
-        if not any(neighbor in retained_index for neighbor in _neighboring_rows(original, domains)):
-            raise ValueError("Twelve-correct guarantee verification failed.")
-
-    rows_by_key = {tuple(row.signs): row for row in candidates}
-    return [rows_by_key[candidate_rows[index]] for index in selected]
+    """Compatibility helper for direct candidate lists and focused unit tests."""
+    allowed_rows = {tuple(row.signs) for row in candidates}
+    domains, weights, retained_ids = _select_ids(
+        base_row,
+        lambda signs: signs in allowed_rows,
+    )
+    rows_by_signs = {tuple(row.signs): row for row in candidates}
+    return [
+        rows_by_signs[_decode_row(row_id, domains, weights)]
+        for row_id in retained_ids
+    ]

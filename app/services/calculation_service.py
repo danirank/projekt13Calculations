@@ -13,7 +13,7 @@ from app.repositories.calculation_repo import (
     calc_people_odds,
     calc_value_of_favorite,
 )
-from app.services.twelve_correct_guarantee import reduce_with_twelve_correct_guarantee
+from app.services.twelve_correct_guarantee import select_guaranteed_rows
 
 
 def reduce_service(
@@ -24,13 +24,23 @@ def reduce_service(
     twelve_correct_guarantee: bool = False,
 ) -> ReduceResponseDto:
 
+    if twelve_correct_guarantee:
+        rows = select_guaranteed_rows(
+            base_row,
+            coupon,
+            filter_value,
+            reduce_filter.groups if reduce_filter is not None else None,
+        )
+        return ReduceResponseDto(
+            rows=rows,
+            sign_representations=calculate_sign_representations(rows, len(base_row)),
+        )
+
     add_value_to_all_rows = append_calculations_to_all_rows(base_row, coupon)
 
     rows = filter_value_and_row_reductions(
         add_value_to_all_rows, filter_value, reduce_filter
     )
-    if twelve_correct_guarantee:
-        rows = reduce_with_twelve_correct_guarantee(base_row, rows)
     return ReduceResponseDto(
         rows=rows,
         sign_representations=calculate_sign_representations(rows, len(base_row)),

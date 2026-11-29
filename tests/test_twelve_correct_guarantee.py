@@ -2,8 +2,11 @@ from itertools import product
 
 import pytest
 
-from app.models.data_classes import Row
-from app.services.twelve_correct_guarantee import reduce_with_twelve_correct_guarantee
+from app.models.data_classes import GroupReduction, Row, SignPick
+from app.services.twelve_correct_guarantee import (
+    reduce_with_twelve_correct_guarantee,
+    select_guaranteed_rows,
+)
 
 
 def _rows(sign_tuples):
@@ -75,4 +78,29 @@ def test_every_original_row_is_independently_verified():
     base = ["1X2", "1X2", "1X2"]
     retained = reduce_with_twelve_correct_guarantee(base, _rows(product(*base)))
     _assert_exhaustively_covered(base, retained)
+
+
+def test_larger_system_uses_sparse_neighborhoods_and_is_repeatable():
+    base = ["1X2"] * 8
+    candidates = _rows(product(*base))
+    first = reduce_with_twelve_correct_guarantee(base, candidates)
+    second = reduce_with_twelve_correct_guarantee(base, candidates)
+    assert [row.signs for row in first] == [row.signs for row in second]
+    _assert_exhaustively_covered(base, first)
+
+
+def test_streamed_candidate_filtering_keeps_the_guarantee():
+    base = ["1X", "X2", "12"]
+    retained = select_guaranteed_rows(base, [], None, None)
+    _assert_exhaustively_covered(base, retained)
+
+
+def test_streamed_reduction_rejects_group_filter_that_blocks_guarantee():
+    restrictive_group = GroupReduction(
+        picks=[SignPick(match_no=1, sign="1"), SignPick(match_no=2, sign="1")],
+        min_hits=2,
+        max_hits=2,
+    )
+    with pytest.raises(ValueError, match="impossible"):
+        select_guaranteed_rows(["1X", "1X"], [], None, [restrictive_group])
 
