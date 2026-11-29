@@ -1,5 +1,6 @@
 from app.models.data_classes import (
     CouponDataDto,
+    CoverageReductionConfigDto,
     FilterValue,
     MatchInfoDto,
     ReduceResponseDto,
@@ -14,6 +15,7 @@ from app.repositories.calculation_repo import (
     calc_value_of_favorite,
 )
 from app.services.twelve_correct_guarantee import select_guaranteed_rows
+from app.services.budget_coverage import evaluate_coverage, select_budget_rows
 
 
 def reduce_service(
@@ -22,7 +24,33 @@ def reduce_service(
     filter_value: FilterValue | None,
     reduce_filter: ReductionFilterDto | None,
     twelve_correct_guarantee: bool = False,
+    coverage_reduction: CoverageReductionConfigDto | None = None,
 ) -> ReduceResponseDto:
+
+    if coverage_reduction is not None and coverage_reduction.enabled:
+        if coverage_reduction.mode == "budget":
+            if coverage_reduction.max_rows is None:
+                raise ValueError("A positive maximum row count is required for budget mode.")
+            rows = select_budget_rows(
+                base_row,
+                coupon,
+                filter_value,
+                reduce_filter.groups if reduce_filter is not None else None,
+                coverage_reduction.max_rows,
+            )
+        else:
+            rows = select_guaranteed_rows(
+                base_row,
+                coupon,
+                filter_value,
+                reduce_filter.groups if reduce_filter is not None else None,
+            )
+        coverage_result = evaluate_coverage(base_row, rows)
+        return ReduceResponseDto(
+            rows=rows,
+            sign_representations=calculate_sign_representations(rows, len(base_row)),
+            coverage_result=coverage_result,
+        )
 
     if twelve_correct_guarantee:
         rows = select_guaranteed_rows(
@@ -34,6 +62,7 @@ def reduce_service(
         return ReduceResponseDto(
             rows=rows,
             sign_representations=calculate_sign_representations(rows, len(base_row)),
+            coverage_result=evaluate_coverage(base_row, rows),
         )
 
     add_value_to_all_rows = append_calculations_to_all_rows(base_row, coupon)

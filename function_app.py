@@ -5,6 +5,7 @@ import azure.functions as func
 from pydantic import BaseModel, Field, ValidationError
 
 from app.models.data_classes import (
+    CoverageReductionConfigDto,
     FilterValue,
     MatchInfoDto,
     ReductionFilterDto,
@@ -22,6 +23,7 @@ class ReduceRequest(BaseModel):
     filter_value: FilterValue = Field(default_factory=FilterValue)
     reduce_filter: ReductionFilterDto | None = None
     twelve_correct_guarantee: bool = False
+    coverage_reduction: CoverageReductionConfigDto | None = None
 
 
 class InitCouponDataRequest(BaseModel):
@@ -63,8 +65,12 @@ def reduce(req: func.HttpRequest) -> func.HttpResponse:
             payload.filter_value,
             payload.reduce_filter,
             payload.twelve_correct_guarantee,
+            payload.coverage_reduction,
         )
-        return _json_response(result)
+        response_payload = result.model_dump(mode="json", by_alias=True)
+        if result.coverage_result is None:
+            response_payload.pop("coverage_result", None)
+        return _json_response(response_payload)
     except ValidationError as error:
         return _validation_response(error)
     except ValueError as error:

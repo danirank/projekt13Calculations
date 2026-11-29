@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Literal
+
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 
 def to_camel(string: str) -> str:
@@ -227,11 +229,33 @@ class SignRepresentationDto(BaseModel):
     )
 
 
+class CoverageReductionConfigDto(BaseModel):
+    enabled: bool = True
+    mode: Literal["guarantee", "budget"] = "guarantee"
+    max_rows: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def require_budget_limit(self):
+        if self.enabled and self.mode == "budget" and self.max_rows is None:
+            raise ValueError("A positive maximum row count is required for budget mode.")
+        return self
+
+
+class CoverageResultDto(BaseModel):
+    original_row_count: int
+    selected_row_count: int
+    reduction_percentage: float
+    guaranteed_correct: int | None
+    coverage: dict[str, float]
+    covered_rows: dict[str, int]
+
+
 class ReduceResponseDto(BaseModel):
     rows: list[Row] = Field(description="Rows that remain after all reductions.")
     sign_representations: list[SignRepresentationDto] = Field(
         description="Sign distribution per match based on the filtered rows."
     )
+    coverage_result: CoverageResultDto | None = None
 
 
 class CouponDataDto(BaseModel):
