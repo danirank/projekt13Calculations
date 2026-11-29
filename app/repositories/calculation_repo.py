@@ -29,13 +29,17 @@ def calc_people_odds(matches: list[MatchInfoDto]) -> float:
 
 
 def calc_value_of_favorite(matches: list[MatchInfoDto]) -> float:
-    people = calc_people_odds(matches)
-    favorite = calc_favorite_odds(matches)
-
-    if favorite == 0:
-        return 0.0
-
-    return round(people / favorite, 2)
+    """Return the row kvot for the signs with the lowest market odds."""
+    market_odds = {
+        "1": lambda match: match.Odds1,
+        "X": lambda match: match.OddsX,
+        "2": lambda match: match.Odds2,
+    }
+    favorite_signs = [
+        min(market_odds, key=lambda sign: market_odds[sign](match))
+        for match in matches
+    ]
+    return calculate_kvot_for_single_row(favorite_signs, matches)
 
 
 def calc_number_of_rows(row: list[str]) -> int:

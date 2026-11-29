@@ -268,6 +268,6 @@ class CouponDataDto(BaseModel):
         examples=[36.2],
     )
     value: float = Field(
-        description="Aggregate value score for the coupon.",
+        description="Product of same-sign ratios for the market favorite row.",
         examples=[21.3],
     )
