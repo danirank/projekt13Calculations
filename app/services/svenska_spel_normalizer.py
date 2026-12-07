@@ -83,6 +83,34 @@ def _participant_names(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str,
     return home, away
 
 
+def _fair_odds(odds: list[float]) -> list[float]:
+    """Odds with the bookmaker margin removed.
+
+    Raw 1/odds sums to more than 1 (the overround). Multiplying each odds by
+    that sum gives fair odds whose implied probabilities sum to exactly 1,
+    which makes them comparable with the Svenska Folket percentages.
+    """
+    if any(value <= 0 for value in odds):
+        # Incomplete market: keep the raw odds rather than spreading 100%
+        # over the outcomes that happen to have odds.
+        return list(odds)
+    overround = sum(1 / value for value in odds)
+    return [value * overround for value in odds]
+
+
+def _margin_free_pct(odds: list[float]) -> list[int]:
+    """Odds -> implied percentages with the bookmaker margin removed."""
+    return [round(100 / value) if value > 0 else 0 for value in _fair_odds(odds)]
+
+
+def _margin_free_kvot(odds: list[float], folk_pct: list[float]) -> list[float]:
+    """Folket's odds divided by the margin-free market odds, per outcome."""
+    return [
+        round((100 / folk) / fair, 2) if folk > 0 and fair > 0 else 0
+        for fair, folk in zip(_fair_odds(odds), folk_pct)
+    ]
+
+
 def _match(event: dict[str, Any]) -> MatchInfoDto:
     event_number = event.get("eventNumber")
     if not isinstance(event_number, int):
@@ -103,16 +131,9 @@ def _match(event: dict[str, Any]) -> MatchInfoDto:
         _number(_folk_value(event, key, outcome), f"event {event_number} folk {outcome}")
         for key, outcome in zip(("one", "x", "two"), outcomes)
     ]
-    odds_pct = [round(100 / value) if value > 0 else 0 for value in odds]
+    odds_pct = _margin_free_pct(odds)
     folk_odds = [round(100 / value, 2) if value > 0 else 0 for value in folk_pct]
-    ratios = [
-        round(folk_odds_value / odds_value, 2)
-        if folk_pct_value > 0 and odds_value > 0
-        else 0
-        for folk_odds_value, odds_value, folk_pct_value in zip(
-            folk_odds, odds, folk_pct
-        )
-    ]
+    ratios = _margin_free_kvot(odds, folk_pct)
     disagreements = [abs(folk - market) for folk, market in zip(folk_pct, odds_pct)]
     largest = max(range(3), key=lambda index: disagreements[index])
     league = _path(event, "match", "league") or {}
